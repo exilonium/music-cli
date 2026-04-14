@@ -600,7 +600,7 @@ show_thumbnail_kitty() {
 }
 
 hide_thumbnail() {
-  temp_dir="/tmp/jiosaavn-kitty-thumbnails"
+  temp_dir="/tmp/music-cli-thumbs"
 
   # Clear screen
   show_banner
