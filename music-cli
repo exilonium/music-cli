@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="1.1.1"
+version_number="1.2.0"
 
 # Colors and UI Icons
 BOLD='\033[1m'
@@ -49,6 +49,7 @@ loop_enabled=0
 radio_mode=0
 radio_station=""
 show_thumbnails="${MUSIC_CLI_SHOW_THUMBNAILS:-1}"
+show_lyrics="${MUSIC_CLI_LYRICS:-1}"
 hist_dir="${MUSIC_CLI_HIST_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/music-cli}"
 [ ! -d "$download_dir" ] && mkdir -p "$download_dir"
 [ ! -d "$hist_dir" ] && mkdir -p "$hist_dir"
@@ -163,6 +164,8 @@ help_info() {
         Search and browse albums instead of individual songs
       -nt, --no-thumb
         Disable thumbnail display
+      -nl, --no-lyrics
+        Disable synced lyrics display
       --rofi
         Use rofi instead of fzf
       --rofi-args \"arguments\"
@@ -613,6 +616,79 @@ hide_thumbnail() {
   fi
 }
 
+start_lyrics_watcher() {
+  _lw_artist="$1"
+  _lw_title="$2"
+  _lw_dur="${3:-0}"
+  _lw_sock="$4"
+  _lw_file="/tmp/music-cli-lyr-$$.txt"
+
+  (
+    _resp=$(curl -s -G --max-time 8 \
+      --data-urlencode "artist_name=$_lw_artist" \
+      --data-urlencode "track_name=$_lw_title" \
+      --data-urlencode "duration=$_lw_dur" \
+      'https://lrclib.net/api/get' 2>/dev/null)
+
+    if [ -z "$_resp" ] || [ "$(printf '%s' "$_resp" | jq -r '.syncedLyrics // .plainLyrics // empty' 2>/dev/null)" = "" ]; then
+      _resp=$(curl -s -G --max-time 8 \
+        --data-urlencode "artist_name=$_lw_artist" \
+        --data-urlencode "track_name=$_lw_title" \
+        'https://lrclib.net/api/search' 2>/dev/null | jq -c '.[0] // empty' 2>/dev/null)
+    fi
+
+    _synced=$(printf '%s' "$_resp" | jq -r '.syncedLyrics // empty' 2>/dev/null)
+    if [ -n "$_synced" ]; then
+      printf '%s\n' "$_synced" | awk -F']' '/^\[[0-9]+:[0-9.]+/{gsub(/\[/,"",$1); split($1,t,":"); printf "%d|%s\n", int(t[1])*60+int(t[2]), $2}' >"$_lw_file"
+    else
+      _plain=$(printf '%s' "$_resp" | jq -r '.plainLyrics // empty' 2>/dev/null)
+      if [ -n "$_plain" ]; then
+        printf "\n${BLUE}--- Lyrics ---${NC}\n%s\n${BLUE}--------------${NC}\n" "$_plain"
+      else
+        printf "${YELLOW}No lyrics found.${NC}\n"
+      fi
+      exit 0
+    fi
+
+    [ ! -s "$_lw_file" ] && exit 0
+
+    _prev_idx=-1
+    _drawn=0
+    while [ ! -S "$_lw_sock" ]; do sleep 0.2; done
+
+    while [ -S "$_lw_sock" ]; do
+      if command -v socat >/dev/null 2>&1; then
+        _pos=$(printf '{"command":["get_property","time-pos"]}\n' | socat - "UNIX-CONNECT:$_lw_sock" 2>/dev/null)
+      else
+        _pos=$(printf '{"command":["get_property","time-pos"]}\n' | nc -U -w 1 "$_lw_sock" 2>/dev/null)
+      fi
+      _sec=$(printf '%s' "$_pos" | sed -n 's/.*"data":[[:space:]]*\([0-9]*\).*/\1/p')
+      if [ -n "$_sec" ]; then
+        _idx=$(awk -F'|' -v s="$_sec" 'BEGIN{i=0} $1 <= s {i=NR} END {print i}' "$_lw_file")
+        if [ -n "$_idx" ] && [ "$_idx" -gt 0 ] && [ "$_idx" != "$_prev_idx" ]; then
+          _prev_idx="$_idx"
+          _p_line=""
+          [ "$_idx" -gt 1 ] && _p_line=$(awk -F'|' -v n="$((_idx - 1))" 'NR==n {print $2; exit}' "$_lw_file")
+          _c_line=$(awk -F'|' -v n="$_idx" 'NR==n {print $2; exit}' "$_lw_file")
+          _n_line=$(awk -F'|' -v n="$((_idx + 1))" 'NR==n {print $2; exit}' "$_lw_file")
+          if [ "$_drawn" = 1 ]; then
+            printf '\033[4A'
+          else
+            printf '\n'
+            _drawn=1
+          fi
+          printf '\r\033[K\033[2m  %s\033[0m\n' "$_p_line"
+          printf '\r\033[K\033[1;36m♪ %s\033[0m\n' "$_c_line"
+          printf '\r\033[K\033[2m  %s\033[0m\n\n' "$_n_line"
+        fi
+      fi
+      sleep 0.5
+    done
+    rm -f "$_lw_file"
+  ) &
+  _lyr_watcher_pid=$!
+}
+
 play_song() {
   [ -z "$song_url" ] && die "Could not get song URL!"
 
@@ -666,8 +742,19 @@ play_song() {
       printf "${BLUE}run 'pkill mpv' to stop...${NC}\n"
       player_status=$?
     else
-      $player_function --no-video --force-media-title="$artist_name - $song_title" --no-sub $loop_flag "$song_url"
-      player_status=$?
+      if [ "$show_lyrics" = 1 ]; then
+        _lyr_sock="/tmp/music-cli-mpv-$$.sock"
+        rm -f "$_lyr_sock"
+        start_lyrics_watcher "$artist_name" "$song_title" "$duration" "$_lyr_sock"
+        $player_function --no-video --quiet --force-media-title="$artist_name - $song_title" --no-sub --input-ipc-server="$_lyr_sock" $loop_flag "$song_url"
+        player_status=$?
+        [ -n "$_lyr_watcher_pid" ] && kill "$_lyr_watcher_pid" 2>/dev/null
+        rm -f "$_lyr_sock" "/tmp/music-cli-lyr-$$.txt"
+        printf '\n'
+      else
+        $player_function --no-video --force-media-title="$artist_name - $song_title" --no-sub $loop_flag "$song_url"
+        player_status=$?
+      fi
     fi
     ;;
   flatpak_mpv)
@@ -676,8 +763,19 @@ play_song() {
       printf "${BLUE}run 'pkill mpv' to stop...${NC}\n"
       player_status=$?
     else
-      flatpak run io.mpv.Mpv --no-video --force-media-title="$artist_name - $song_title" --no-sub $loop_flag "$song_url"
-      player_status=$?
+      if [ "$show_lyrics" = 1 ]; then
+        _lyr_sock="/tmp/music-cli-mpv-$$.sock"
+        rm -f "$_lyr_sock"
+        start_lyrics_watcher "$artist_name" "$song_title" "$duration" "$_lyr_sock"
+        flatpak run io.mpv.Mpv --no-video --quiet --force-media-title="$artist_name - $song_title" --no-sub --input-ipc-server="$_lyr_sock" $loop_flag "$song_url"
+        player_status=$?
+        [ -n "$_lyr_watcher_pid" ] && kill "$_lyr_watcher_pid" 2>/dev/null
+        rm -f "$_lyr_sock" "/tmp/music-cli-lyr-$$.txt"
+        printf '\n'
+      else
+        flatpak run io.mpv.Mpv --no-video --force-media-title="$artist_name - $song_title" --no-sub $loop_flag "$song_url"
+        player_status=$?
+      fi
     fi
     ;;
   *)
@@ -804,6 +902,7 @@ while [ $# -gt 0 ]; do
     ;;
   -a | --album) album_search=1 ;;
   -nt | --no-thumb) show_thumbnails=0 ;;
+  -nl | --no-lyrics) show_lyrics=0 ;;
   --rofi) use_external_menu=1 ;;
   --rofi-args)
     [ $# -lt 2 ] && die "missing argument for --rofi-args!"
