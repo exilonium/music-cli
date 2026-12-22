@@ -1,0 +1,6 @@
+*.log
+temp
+tmp/
+*.patch
+*.orig
+*.rej
